@@ -226,11 +226,11 @@ class BatchInferenceAPI:
             all_responses = responses
             all_batch_ids = [batch_id]
 
-        # Save responses to cache
-        if self.cache_manager is not None and use_cache:
-            for prompt, response in zip(uncached_prompts, responses):
-                if response is not None:
-                    self.cache_manager.save_cache(prompt=prompt, params=llm_params, responses=[response])
+            # Save responses to cache
+            if self.cache_manager is not None and use_cache:
+                for prompt, response in zip(uncached_prompts, responses):
+                    if response is not None:
+                        self.cache_manager.save_cache(prompt=prompt, params=llm_params, responses=[response])
 
         # Merge cached and new responses
         final_responses = [None] * len(prompts)
