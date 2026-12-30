@@ -48,6 +48,7 @@ class StopReason(str, Enum):
     API_ERROR = "api_error"
     PROMPT_BLOCKED = "prompt_blocked"
     TOOL_USE = "tool_use"
+    PAUSE_TURN = "pause_turn"
     UNKNOWN = "unknown"
 
     def __str__(self):
@@ -100,6 +101,8 @@ class LLMResponse(pydantic.BaseModel):
             return StopReason.API_ERROR
         elif v in ["tool_use"]:
             return StopReason.TOOL_USE
+        elif v in ["pause_turn"]:
+            return StopReason.PAUSE_TURN
         elif v in ["recitation"]:
             return GeminiStopReason.RECITATION
         elif v in ["safety"]:

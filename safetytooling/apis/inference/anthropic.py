@@ -43,6 +43,9 @@ VISION_MODELS = {
 
 LOGGER = logging.getLogger(__name__)
 
+# Upper bound on follow-up requests for one paused turn, so a turn cannot spend without limit.
+MAX_PAUSE_CONTINUATIONS = 10
+
 
 class AnthropicChatModel(InferenceAPIModel):
     def __init__(
@@ -101,6 +104,33 @@ class AnthropicChatModel(InferenceAPIModel):
         text_parts = [part for part in text_parts if part.strip() != ""]
         return "\n\n".join(text_parts) if text_parts else ""
 
+    async def _create_message(self, *, messages, **request) -> anthropic.types.Message:
+        """Call messages.create and finish any turn the API paused.
+
+        Server tools such as web search can stop a long turn with `pause_turn`. The API expects the
+        assistant content to be sent back so Claude can continue. Returns one message holding all of
+        the content and the summed input/output tokens. If the turn is still paused after
+        MAX_PAUSE_CONTINUATIONS, the partial message is returned with stop_reason "pause_turn".
+        """
+        response = await self.aclient.messages.create(messages=messages, **request)
+        content = list(response.content)
+        usage = response.usage
+        for _ in range(MAX_PAUSE_CONTINUATIONS):
+            if response.stop_reason != "pause_turn":
+                break
+            response = await self.aclient.messages.create(
+                messages=[*messages, {"role": "assistant", "content": content}], **request
+            )
+            content += response.content
+            if usage and response.usage:
+                usage = usage.model_copy(
+                    update={
+                        "input_tokens": usage.input_tokens + response.usage.input_tokens,
+                        "output_tokens": usage.output_tokens + response.usage.output_tokens,
+                    }
+                )
+        return response.model_copy(update={"content": content, "usage": usage})
+
     async def _execute_tool_loop(self, chat_messages, model_id, sys_prompt, anthropic_tools, tools, **kwargs):
         """Handle tool execution loop and return all generated content."""
         current_messages = chat_messages.copy()
@@ -108,7 +138,7 @@ class AnthropicChatModel(InferenceAPIModel):
         all_generated_content = []
 
         while True:
-            response = await self.aclient.messages.create(
+            response = await self._create_message(
                 messages=current_messages,
                 model=model_id,
                 max_tokens=kwargs.get("max_tokens", 2000),
@@ -247,7 +277,7 @@ class AnthropicChatModel(InferenceAPIModel):
                             chat_messages, model_id, sys_prompt, anthropic_tools, tools, **kwargs
                         )
                     else:
-                        response = await self.aclient.messages.create(
+                        response = await self._create_message(
                             messages=chat_messages,
                             model=model_id,
                             max_tokens=kwargs.pop("max_tokens", 2000),
