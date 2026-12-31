@@ -38,6 +38,7 @@ class ExperimentConfigBase:
     gemini_recitation_rate_check_volume: int = 100
     gemini_recitation_rate_threshold: float = 0.5
     anthropic_num_threads: int = 40
+    anthropic_fraction_rate_limit: float | None = None
     gray_swan_num_threads: int = 40
     huggingface_num_threads: int = 100
     together_num_threads: int = 40
@@ -87,6 +88,7 @@ class ExperimentConfigBase:
                 gemini_recitation_rate_check_volume=self.gemini_recitation_rate_check_volume,
                 gemini_recitation_rate_threshold=self.gemini_recitation_rate_threshold,
                 anthropic_num_threads=self.anthropic_num_threads,
+                anthropic_fraction_rate_limit=self.anthropic_fraction_rate_limit,
                 together_num_threads=self.together_num_threads,
                 openrouter_num_threads=self.openrouter_num_threads,
                 gray_swan_num_threads=self.gray_swan_num_threads,
