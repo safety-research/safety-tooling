@@ -93,6 +93,7 @@ class InferenceAPI:
         no_cache: bool = False,
         oai_embedding_batch_size: int = 2048,
         max_mem_usage_mb: float = 5_000,
+        anthropic_fraction_rate_limit: float | None = None,
     ):
         """
         Set prompt_history_dir to None to disable saving prompt history.
@@ -103,8 +104,11 @@ class InferenceAPI:
 
         if openai_fraction_rate_limit > 1:
             raise ValueError("openai_fraction_rate_limit must be 1 or less")
+        if anthropic_fraction_rate_limit is not None and not (0 < anthropic_fraction_rate_limit <= 1):
+            raise ValueError("anthropic_fraction_rate_limit must be in (0, 1]")
 
         self.anthropic_num_threads = anthropic_num_threads
+        self.anthropic_fraction_rate_limit = anthropic_fraction_rate_limit
         self.openai_fraction_rate_limit = openai_fraction_rate_limit
         self.openai_base_url = openai_base_url
         # limit openai api calls to stop async jamming
@@ -179,6 +183,7 @@ class InferenceAPI:
             num_threads=self.anthropic_num_threads,
             prompt_history_dir=self.prompt_history_dir,
             anthropic_api_key=anthropic_api_key,
+            frac_rate_limit=self.anthropic_fraction_rate_limit,
         )
 
         self._huggingface = HuggingFaceModel(

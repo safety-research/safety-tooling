@@ -43,16 +43,74 @@ VISION_MODELS = {
 
 LOGGER = logging.getLogger(__name__)
 
+DEFAULT_ANTHROPIC_RPM = 50
+DEFAULT_ANTHROPIC_TPM = 40_000
+
+
+class _RateLimitCapacityError(ValueError):
+    pass
+
+
+class _RateLimitResource:
+    """Token-bucket rate-limit resource replenished continuously per minute."""
+
+    def __init__(self, refresh_rate: float, total: float = 0, throughput: float = 0):
+        self.refresh_rate = refresh_rate
+        self.total = total
+        self.throughput = throughput
+        now = time.monotonic()
+        self.last_update_time = now
+        self.start_time = now
+        self.value = self.refresh_rate
+
+    def _replenish(self) -> None:
+        curr_time = time.monotonic()
+        dt = max(0.0, curr_time - self.last_update_time)
+        self.value = min(
+            self.refresh_rate,
+            self.value + dt * self.refresh_rate / 60,
+        )
+        self.last_update_time = curr_time
+        elapsed = curr_time - self.start_time
+        self.throughput = (self.total / elapsed * 60) if elapsed > 0 else 0.0
+
+    def geq(self, amount: float) -> bool:
+        self._replenish()
+        return self.value >= amount
+
+    def consume(self, amount: float) -> None:
+        if amount < 0:
+            raise ValueError(f"Cannot consume a negative amount: {amount}")
+        assert self.geq(amount), f"Resource does not have enough capacity to consume {amount} units"
+        self.value -= amount
+        self.total += amount
+
+
+def _parse_int_header(headers: dict[str, str], key: str) -> int | None:
+    raw = headers.get(key)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
 
 class AnthropicChatModel(InferenceAPIModel):
+    frac_rate_limit: float | None = None
+
     def __init__(
         self,
         num_threads: int,
         prompt_history_dir: Path | None = None,
         anthropic_api_key: str | None = None,
+        frac_rate_limit: float | None = None,
     ):
+        if frac_rate_limit is not None and not (0 < frac_rate_limit <= 1):
+            raise ValueError("frac_rate_limit must be in (0, 1]")
         self.num_threads = num_threads
         self.prompt_history_dir = prompt_history_dir
+        self.frac_rate_limit = frac_rate_limit
         if anthropic_api_key:
             self.aclient = AsyncAnthropic(api_key=anthropic_api_key)
         else:
@@ -60,6 +118,181 @@ class AnthropicChatModel(InferenceAPIModel):
 
         self.available_requests = asyncio.BoundedSemaphore(int(self.num_threads))
         self.kwarg_change_name = {"stop": "stop_sequences"}
+        self.model_ids: set[str] = set()
+        self.request_capacity: dict[str, _RateLimitResource] = {}
+        self.token_capacity: dict[str, _RateLimitResource] = {}
+        self.input_token_capacity: dict[str, _RateLimitResource] = {}
+        self.output_token_capacity: dict[str, _RateLimitResource] = {}
+        self.lock_add = asyncio.Lock()
+        self.lock_consume = asyncio.Lock()
+
+    @staticmethod
+    def _estimate_content_chars(content) -> int:
+        if isinstance(content, str):
+            return len(content)
+        if isinstance(content, list):
+            total = 0
+            for item in content:
+                if isinstance(item, dict):
+                    for field in ("text", "thinking", "content"):
+                        if isinstance(item.get(field), str):
+                            total += len(item[field])
+                            break
+                elif isinstance(item, str):
+                    total += len(item)
+                elif hasattr(item, "text") and isinstance(item.text, str):
+                    total += len(item.text)
+            return total
+        return 0
+
+    @classmethod
+    def _count_prompt_token_capacity(cls, prompt: Prompt, **kwargs) -> tuple[int, int]:
+        buffer = 5
+        min_input_tokens = 5
+        num_tokens = 0.0
+        for message in prompt.messages:
+            num_tokens += 1
+            num_tokens += cls._estimate_content_chars(message.content) / 4
+        input_tokens = max(min_input_tokens, int(num_tokens + buffer))
+        max_tokens = kwargs.get("max_tokens", 2000)
+        if max_tokens is None:
+            max_tokens = 2000
+        return input_tokens, max(0, int(max_tokens))
+
+    @classmethod
+    def _count_messages_token_capacity(
+        cls, chat_messages: list[dict], sys_prompt: str | None, **kwargs
+    ) -> tuple[int, int]:
+        buffer = 5
+        min_input_tokens = 5
+        num_tokens = (len(sys_prompt) / 4 + 1) if sys_prompt else 0.0
+        for message in chat_messages:
+            num_tokens += 1
+            num_tokens += cls._estimate_content_chars(message.get("content")) / 4
+        input_tokens = max(min_input_tokens, int(num_tokens + buffer))
+        max_tokens = kwargs.get("max_tokens", 2000)
+        if max_tokens is None:
+            max_tokens = 2000
+        return input_tokens, max(0, int(max_tokens))
+
+    async def _get_dummy_response_header(self, model_id: str) -> dict[str, str]:
+        try:
+            raw_response = await self.aclient.messages.with_raw_response.create(
+                model=model_id,
+                max_tokens=1,
+                messages=[{"role": "user", "content": "Say 1"}],
+            )
+            return {k.lower(): v for k, v in raw_response.headers.items()}
+        except Exception as e:
+            LOGGER.warning(
+                f"Failed to fetch Anthropic rate-limit headers for {model_id} ({e}); "
+                f"falling back to defaults (rpm={DEFAULT_ANTHROPIC_RPM}, tpm={DEFAULT_ANTHROPIC_TPM})."
+            )
+            return {}
+
+    async def add_model_id(self, model_id: str) -> None:
+        if model_id in self.model_ids:
+            return
+        assert self.frac_rate_limit is not None
+
+        headers = {k.lower(): v for k, v in (await self._get_dummy_response_header(model_id)).items()}
+
+        req_limit = _parse_int_header(headers, "anthropic-ratelimit-requests-limit")
+        req_remaining = _parse_int_header(headers, "anthropic-ratelimit-requests-remaining")
+        if req_limit is None or req_limit <= 0:
+            req_limit = DEFAULT_ANTHROPIC_RPM
+            req_remaining = req_limit
+
+        in_limit = _parse_int_header(headers, "anthropic-ratelimit-input-tokens-limit")
+        in_remaining = _parse_int_header(headers, "anthropic-ratelimit-input-tokens-remaining")
+        out_limit = _parse_int_header(headers, "anthropic-ratelimit-output-tokens-limit")
+        out_remaining = _parse_int_header(headers, "anthropic-ratelimit-output-tokens-remaining")
+        tok_limit = _parse_int_header(headers, "anthropic-ratelimit-tokens-limit")
+        tok_remaining = _parse_int_header(headers, "anthropic-ratelimit-tokens-remaining")
+
+        if tok_limit is None or tok_limit <= 0:
+            if in_limit is not None and in_limit > 0 and out_limit is not None and out_limit > 0:
+                tok_limit = in_limit + out_limit
+                if in_remaining is not None and out_remaining is not None:
+                    tok_remaining = in_remaining + out_remaining
+                else:
+                    tok_remaining = tok_limit
+            else:
+                tok_limit = DEFAULT_ANTHROPIC_TPM
+                tok_remaining = tok_limit
+
+        def _make_bucket(limit: int, remaining: int | None) -> _RateLimitResource:
+            cap = limit * self.frac_rate_limit
+            bucket = _RateLimitResource(cap)
+            if remaining is not None:
+                consumed = max(0, limit - remaining)
+                if consumed > 0:
+                    bucket.consume(min(cap, consumed))
+            return bucket
+
+        self.request_capacity[model_id] = _make_bucket(req_limit, req_remaining)
+        self.token_capacity[model_id] = _make_bucket(tok_limit, tok_remaining)
+        if in_limit is not None and in_limit > 0:
+            self.input_token_capacity[model_id] = _make_bucket(in_limit, in_remaining)
+        if out_limit is not None and out_limit > 0:
+            self.output_token_capacity[model_id] = _make_bucket(out_limit, out_remaining)
+        self.model_ids.add(model_id)
+
+    def _validate_rate_limit_capacity(self, model_id: str, input_tokens: int, output_tokens: int) -> None:
+        total_tokens = input_tokens + output_tokens
+        req_cap = self.request_capacity[model_id]
+        if req_cap.refresh_rate < 1:
+            raise _RateLimitCapacityError(
+                f"Request rate limit capacity ({req_cap.refresh_rate}) is less than 1 for {model_id}; "
+                "increase anthropic_fraction_rate_limit."
+            )
+        tok_cap = self.token_capacity[model_id]
+        if tok_cap.refresh_rate < total_tokens:
+            raise _RateLimitCapacityError(
+                f"Request token count ({total_tokens}) exceeds model TPM capacity ({tok_cap.refresh_rate}) "
+                f"for {model_id}; reduce prompt/max_tokens or increase anthropic_fraction_rate_limit."
+            )
+        in_cap = self.input_token_capacity.get(model_id)
+        if in_cap is not None and in_cap.refresh_rate < input_tokens:
+            raise _RateLimitCapacityError(
+                f"Prompt input token count ({input_tokens}) exceeds model input TPM capacity "
+                f"({in_cap.refresh_rate}) for {model_id}."
+            )
+        out_cap = self.output_token_capacity.get(model_id)
+        if out_cap is not None and out_cap.refresh_rate < output_tokens:
+            raise _RateLimitCapacityError(
+                f"Requested max_tokens ({output_tokens}) exceeds model output TPM capacity "
+                f"({out_cap.refresh_rate}) for {model_id}."
+            )
+
+    async def _acquire_rate_limit(self, model_id: str, input_tokens: int, output_tokens: int) -> None:
+        if self.frac_rate_limit is None:
+            return
+        if model_id not in self.model_ids:
+            async with self.lock_add:
+                await self.add_model_id(model_id)
+        self._validate_rate_limit_capacity(model_id, input_tokens, output_tokens)
+        total_tokens = input_tokens + output_tokens
+        while True:
+            async with self.lock_consume:
+                req_cap = self.request_capacity[model_id]
+                tok_cap = self.token_capacity[model_id]
+                in_cap = self.input_token_capacity.get(model_id)
+                out_cap = self.output_token_capacity.get(model_id)
+                if (
+                    req_cap.geq(1)
+                    and tok_cap.geq(total_tokens)
+                    and (in_cap is None or in_cap.geq(input_tokens))
+                    and (out_cap is None or out_cap.geq(output_tokens))
+                ):
+                    req_cap.consume(1)
+                    tok_cap.consume(total_tokens)
+                    if in_cap is not None:
+                        in_cap.consume(input_tokens)
+                    if out_cap is not None:
+                        out_cap.consume(output_tokens)
+                    break
+            await asyncio.sleep(0.01)
 
     def _convert_content_blocks_to_list(self, content_blocks) -> list:
         """Convert Anthropic content blocks to a serializable format."""
@@ -107,7 +340,12 @@ class AnthropicChatModel(InferenceAPIModel):
         total_usage = Usage(input_tokens=0, output_tokens=0)
         all_generated_content = []
 
+        turn = 0
         while True:
+            if turn > 0 and self.frac_rate_limit is not None:
+                turn_in, turn_out = self._count_messages_token_capacity(current_messages, sys_prompt, **kwargs)
+                await self._acquire_rate_limit(model_id, turn_in, turn_out)
+            turn += 1
             response = await self.aclient.messages.create(
                 messages=current_messages,
                 model=model_id,
@@ -229,6 +467,15 @@ class AnthropicChatModel(InferenceAPIModel):
         prompt_file = self.create_prompt_history_file(prompt, model_id, self.prompt_history_dir)
 
         LOGGER.debug(f"Making {model_id} call")
+        input_tokens = 0
+        output_tokens = 0
+        if self.frac_rate_limit is not None:
+            input_tokens, output_tokens = self._count_prompt_token_capacity(prompt, **kwargs)
+            if model_id not in self.model_ids:
+                async with self.lock_add:
+                    await self.add_model_id(model_id)
+            self._validate_rate_limit_capacity(model_id, input_tokens, output_tokens)
+
         response: anthropic.types.Message | None = None
         generated_content: list[ChatMessage] = []
         total_usage = None
@@ -238,6 +485,8 @@ class AnthropicChatModel(InferenceAPIModel):
         async with self.available_requests:
             error_list = []
             for i in range(max_attempts):
+                if self.frac_rate_limit is not None:
+                    await self._acquire_rate_limit(model_id, input_tokens, output_tokens)
                 try:
                     api_start = time.time()
 
@@ -270,6 +519,8 @@ class AnthropicChatModel(InferenceAPIModel):
                 except (TypeError, anthropic.NotFoundError) as e:
                     raise e
                 except Exception as e:
+                    if isinstance(e, _RateLimitCapacityError):
+                        raise e
                     error_info = (
                         f"Exception Type: {type(e).__name__}, Error Details: {str(e)}, Traceback: {format_exc()}"
                     )
