@@ -34,12 +34,14 @@ class Resource:
         Updates the value of the resource based on the time since the last update.
         """
         curr_time = time.time()
+        dt = max(0.0, curr_time - self.last_update_time)
         self.value = min(
             self.refresh_rate,
-            self.value + (curr_time - self.last_update_time) * self.refresh_rate / 60,
+            self.value + dt * self.refresh_rate / 60,
         )
         self.last_update_time = curr_time
-        self.throughput = self.total / (curr_time - self.start_time) * 60
+        elapsed = curr_time - self.start_time
+        self.throughput = (self.total / elapsed * 60) if elapsed > 0 else 0.0
 
     def geq(self, amount: float) -> bool:
         self._replenish()
@@ -137,16 +139,17 @@ class OpenAIModel(InferenceAPIModel):
         start = time.time()
 
         async def attempt_api_call():
-            async with self.lock_consume:
-                request_capacity, token_capacity = (
-                    self.request_capacity[model_id],
-                    self.token_capacity[model_id],
-                )
-                if request_capacity.geq(1) and token_capacity.geq(token_count):
-                    request_capacity.consume(1)
-                    token_capacity.consume(token_count)
-                else:
-                    await asyncio.sleep(0.01)
+            while True:
+                async with self.lock_consume:
+                    request_capacity, token_capacity = (
+                        self.request_capacity[model_id],
+                        self.token_capacity[model_id],
+                    )
+                    if request_capacity.geq(1) and token_capacity.geq(token_count):
+                        request_capacity.consume(1)
+                        token_capacity.consume(token_count)
+                        break
+                await asyncio.sleep(0.01)
 
             # Make the API call outside the lock
             return await asyncio.wait_for(
@@ -157,7 +160,15 @@ class OpenAIModel(InferenceAPIModel):
         async with self.lock_add:
             await self.add_model_id(model_id)
         token_count = self._count_prompt_token_capacity(prompt, **kwargs)
-        assert self.token_capacity[model_id].refresh_rate >= token_count, "Prompt is too long for any model to handle."
+        if self.request_capacity[model_id].refresh_rate < 1:
+            raise ValueError(
+                f"Request rate limit capacity ({self.request_capacity[model_id].refresh_rate}) "
+                f"is less than 1 for {model_id}; increase frac_rate_limit."
+            )
+        if self.token_capacity[model_id].refresh_rate < token_count:
+            raise ValueError(
+                f"Prompt is too long for model capacity ({token_count} > {self.token_capacity[model_id].refresh_rate})."
+            )
         responses: Optional[list[LLMResponse]] = None
         for i in range(max_attempts):
             try:
